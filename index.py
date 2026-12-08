@@ -5,6 +5,7 @@ import re
 import threading
 import requests
 import io
+from datetime import datetime, timezone, timedelta
 from bs4 import BeautifulSoup
 from PyPDF2 import PdfReader, PdfWriter
 import telebot
@@ -30,17 +31,13 @@ app = Flask(__name__)
 
 # --- CHANNELS & LINKS ---
 REQUIRED_CHATS = [
-    # '@studenthelpclub',          # (BANNED - Commented out)
-    # '@studenthelpclubofficial',  # (BANNED - Commented out)
     -1004353231367               # IGNOU Solved Group (Numeric ID)
 ]
 
 YT_POST_DESTINATIONS = [
-    '@studenthelpclub',
     -1004353231367
 ]
 
-# Alert channel ko bhi bache huye group ID par shift kar diya
 AUTO_ALERT_CHANNEL = -1004353231367 
 
 FINAL_GROUP_LINK = "https://t.me/+YwUmMpjCgHFkZDdl"
@@ -71,18 +68,46 @@ try:
     creds = ServiceAccountCredentials.from_json_keyfile_dict(creds_dict, scope)
     client = gspread.authorize(creds)
 
-    user_doc = client.open("Student Help Club Data")
-    users_sheet = user_doc.worksheet("Users")
-
-    master_doc = client.open("Master Sheet")
+    # 1. Master Sheet (2027 IGNOU) -> Sheet1 (PDFs) & Sheet2 (YouTube Links)
+    master_doc = client.open_by_key("1vKEf37-F10t_gL7qKzzG9GgiVHfHRT4--uYBp0IwLhM")
     sheet1 = master_doc.worksheet("Sheet1")
-    sheet4 = master_doc.worksheet("Sheet4")
+    sheet2_yt = master_doc.worksheet("Sheet2")
+
+    # 2. Student Data Sheet -> Sheet2 (Sales/Orders Log) & Sheet3 (Users & Referrals)
+    user_doc = client.open_by_key("1BravYY-W2TAbJQbYNupNot3pSnhxoBC_r3eEQ-3nTWE")
+    orders_sheet = user_doc.worksheet("Sheet2")
+    users_sheet = user_doc.worksheet("Sheet3")
+
+    # Agar headers khali hain toh automatically add kar dega
+    if not users_sheet.row_values(1):
+        users_sheet.append_row(["User ID", "First Name", "Username", "Joined Info", "Points", "Referred By"])
+    if not orders_sheet.row_values(1):
+        orders_sheet.append_row(["Date & Time (IST)", "User ID", "Client Name", "Courses Ordered", "Medium", "Amount (₹)", "Payment Mode"])
+
 except Exception as e:
     print(f"Google Sheets Connection Error: {e}")
 
 # ==========================================
-# 🛠️ HELPER FUNCTIONS (ANTI-CHEAT REFERRAL & YT)
+# 🛠️ HELPER FUNCTIONS (ORDERS, REFERRAL & YT)
 # ==========================================
+def get_ist_time():
+    ist = timezone(timedelta(hours=5, minutes=30))
+    return datetime.now(ist).strftime("%Y-%m-%d %I:%M %p")
+
+def log_order_to_sheet(user_id, client_name, courses_str, medium_str, amount, payment_mode):
+    try:
+        orders_sheet.append_row([
+            get_ist_time(),
+            str(user_id),
+            str(client_name),
+            str(courses_str),
+            str(medium_str),
+            str(amount),
+            str(payment_mode)
+        ])
+    except Exception as e:
+        print(f"Order Logging Error: {e}")
+
 def clean_string(text):
     return re.sub(r'[^A-Z0-9]', '', str(text).upper())
 
@@ -142,9 +167,8 @@ def save_user_secure(message, referrer_id=None):
                 if str(referrer_id) in col_vals:
                     valid_referrer = str(referrer_id)
             
-            users_sheet.append_row([user_id, name, username, "N/A", "0", valid_referrer])
+            users_sheet.append_row([user_id, name, username, get_ist_time(), "0", valid_referrer])
             
-            # Temporary store referrer ID until verified
             if valid_referrer != "None":
                  USER_STATE[user_id] = {'pending_referrer': valid_referrer}
 
@@ -227,11 +251,11 @@ def handle_chatid(message):
 @bot.message_handler(commands=['post_yt'])
 def manual_post_youtube(message):
     if message.from_user.id != ADMIN_ID: return
-    bot.reply_to(message, "⏳ <i>Scanning Sheet 4 for the latest YouTube Link...</i>", parse_mode='HTML')
+    bot.reply_to(message, "⏳ <i>Scanning Sheet2 for the latest YouTube Link...</i>", parse_mode='HTML')
     try:
-        records_4 = sheet4.get_all_values()
+        records_yt = sheet2_yt.get_all_values()
         found_row = None
-        for row in records_4[1:]:
+        for row in records_yt[1:]:
             if len(row) > 3 and "youtu" in str(row[3]).lower():
                 found_row = row
                 break
@@ -265,7 +289,7 @@ def manual_post_youtube(message):
             bot.send_message(message.chat.id, f"✅ <b>Success!</b> Broadcasted to {success_count} groups/channels.", parse_mode='HTML')
             POSTED_YT_LINKS.add(yt_link)
         else:
-            bot.send_message(message.chat.id, "❌ Error: No valid YouTube link found.")
+            bot.send_message(message.chat.id, "❌ Error: No valid YouTube link found in Sheet2.")
     except Exception as e:
         bot.send_message(message.chat.id, f"❌ Failed to post: {e}")
 
@@ -298,9 +322,8 @@ def broadcast_message(message):
 def background_auto_tasks():
     global POSTED_YT_LINKS, LAST_IGNOU_ALERT
     
-    # STARTUP: Purane saare links ko "Already Posted" maan lo taaki repeat post na hon
     try:
-        records = sheet4.get_all_values()
+        records = sheet2_yt.get_all_values()
         for row in records[1:]:
             if len(row) > 3 and "youtu" in str(row[3]).lower():
                 POSTED_YT_LINKS.add(str(row[3]).strip())
@@ -308,15 +331,12 @@ def background_auto_tasks():
 
     while True:
         try:
-            # 1. YOUTUBE AUTOMATIC POSTING (Scheduled Support)
-            records_4 = sheet4.get_all_values()
-            for row in records_4[1:]:
+            # 1. YOUTUBE AUTOMATIC POSTING (From Sheet2)
+            records_yt = sheet2_yt.get_all_values()
+            for row in records_yt[1:]:
                 if len(row) > 3:
                     yt_link = str(row[3]).strip()
-                    # Check saare links karega, par process unhe karega jo abhi tak post nahi hue
                     if yt_link != "" and "youtu" in yt_link.lower() and yt_link not in POSTED_YT_LINKS:
-                        
-                        # 🔥 AB CHECK KAREGA KI KYA VIDEO PUBLIC HO GAYI HAI 🔥
                         if is_video_public(yt_link):
                             subject_code = str(row[0]).strip().upper()
                             
@@ -338,7 +358,6 @@ def background_auto_tasks():
                                 try: bot.send_message(dest, yt_msg, parse_mode='HTML', reply_markup=markup, disable_web_page_preview=False)
                                 except Exception: pass
                                 
-                            # Post hone ke baad list mein daal dega taaki dubara kabhi post na ho
                             POSTED_YT_LINKS.add(yt_link)
                             
         except Exception: pass
@@ -369,7 +388,6 @@ def background_auto_tasks():
                     LAST_IGNOU_ALERT = alert_text
         except Exception: pass
         
-        # Ab bot har 5 MINUTE mein check karega ki koi video ka time hua ya nahi
         time.sleep(300)
 
 bg_thread = threading.Thread(target=background_auto_tasks, daemon=True)
@@ -410,7 +428,6 @@ def handle_back(call):
     if user_id in USER_STATE:
         if 'pending_discount' in USER_STATE[user_id]:
             USER_STATE[user_id]['pending_discount'] = 0
-        # Don't delete USER_STATE entirely here so pending referrers are preserved
         
     try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
     except: pass
@@ -419,9 +436,6 @@ def handle_back(call):
 def send_join_message(chat_id):
     markup = InlineKeyboardMarkup(row_width=1)
     markup.add(
-        # Banned channels commented out below:
-        # InlineKeyboardButton("📢 Join Main Channel", url="https://t.me/studenthelpclub"),
-        # InlineKeyboardButton("👥 Join Discussion Group", url="https://t.me/studenthelpclubofficial"),
         InlineKeyboardButton("📚 Join IGNOU Solved Group", url="https://t.me/+YwUmMpjCgHFkZDdl"),
         InlineKeyboardButton("✅ I Have Joined (Verify)", callback_data="verify_join")
     )
@@ -489,7 +503,6 @@ def handle_refer_earn(call):
 def verify_callback(call):
     user_id = call.from_user.id
     if check_membership(user_id):
-        # Now that membership is confirmed, check for pending referrer and award points
         if user_id in USER_STATE and 'pending_referrer' in USER_STATE[user_id]:
             valid_referrer = USER_STATE[user_id]['pending_referrer']
             ref_row = get_user_row(valid_referrer)
@@ -505,7 +518,6 @@ def verify_callback(call):
                     )
                 except:
                     pass
-            # Clear pending referrer so it's not credited again
             del USER_STATE[user_id]['pending_referrer']
 
         try: bot.edit_message_reply_markup(call.message.chat.id, call.message.message_id, reply_markup=None)
@@ -584,7 +596,6 @@ def fetch_ignou_result(enr_no, chat_id):
         caption_text = (
             f"✅ <b>Result Generated for Enrollment:</b> <code>{enr_no}</code>\n\n"
             f"🚀 <i>Service Powered by:</i> <b>Student Help Club</b>\n"
-            # (Channel link removed)
             f"🌐 <b>Website:</b> studenthelpclub.in"
         )
         with open(file_name, 'rb') as photo:
@@ -621,7 +632,6 @@ def handle_flow(call):
         if not user_id_match: return
             
         target_uid = int(user_id_match.group(1))
-        # 🔥 FIX 2: Text message cleanup for rejection
         reject_msg = (
             "⚠️ <b>Payment Verification Unsuccessful</b>\n\n"
             "Dear Student,\nWe could not verify the payment/order request you provided. It appears to be invalid or incomplete, and your PDF delivery has been paused.\n\n"
@@ -639,29 +649,34 @@ def handle_flow(call):
         bot.answer_callback_query(call.id, "Order Rejected and User Notified!")
         return
 
-    # 🔥 THREADED ADMIN VERIFY SO BOT NEVER HANGS 🔥
     if call.data == "admin_verify":
         if call.from_user.id != ADMIN_ID: return
         caption = call.message.caption
         if not caption: return
             
         user_id_match = re.search(r"(?:System ID|UserID):\s*(?:<code>)?(\d+)(?:<\/code>)?", caption)
+        name_match = re.search(r"Client Name:\s*(.+)", caption)
         courses_match = re.search(r"Selected Courses:\s*(.+)", caption)
         medium_match = re.search(r"Medium Selected:\s*(HINDI|ENGLISH|N/A)", caption, re.IGNORECASE)
+        amount_match = re.search(r"Amount Paid:\s*₹(\d+)", caption)
         
         if not (user_id_match and courses_match and medium_match):
             bot.answer_callback_query(call.id, "❌ Error: Could not parse admin caption data!", show_alert=True)
             return
             
         target_uid = int(user_id_match.group(1))
+        client_name = name_match.group(1).strip() if name_match else "N/A"
         courses_str = courses_match.group(1).strip()
         medium_str = medium_match.group(1).strip().upper()
+        paid_amt = amount_match.group(1) if amount_match else str(len(courses_str.split(",")) * PRICE_PER_PDF)
         
         bot.answer_callback_query(call.id, "Processing PDF Delivery...")
         
         def run_verify():
             success = deliver_pdfs_to_user(target_uid, courses_str, medium_str)
             if success:
+                # Feature 2: Order ko Sheet2 mein log karna
+                log_order_to_sheet(target_uid, client_name, courses_str, medium_str, paid_amt, "UPI / Paid")
                 try: bot.edit_message_caption(chat_id=call.message.chat.id, message_id=call.message.message_id, caption=caption + "\n\n<b>[STATUS: APPROVED & DELIVERED ✅]</b>", parse_mode='HTML')
                 except Exception: pass
             else:
@@ -796,6 +811,7 @@ def handle_flow(call):
         
         c_str = ", ".join(order.get('valid_courses', []))
         med_str = order.get('medium', 'HINDI')
+        client_name = call.from_user.first_name or "N/A"
         
         discount_to_apply = order.get('pending_discount', 0)
         if discount_to_apply > 0:
@@ -810,7 +826,9 @@ def handle_flow(call):
         )
         
         def run_free_delivery():
-            deliver_pdfs_to_user(user_id, c_str, med_str)
+            success = deliver_pdfs_to_user(user_id, c_str, med_str)
+            if success:
+                log_order_to_sheet(user_id, client_name, c_str, med_str, 0, f"Points Redeemed ({discount_to_apply} pts)")
         threading.Thread(target=run_free_delivery, daemon=True).start()
 
     elif call.data == "view_sample":
@@ -884,6 +902,7 @@ def handle_flow(call):
         total = order.get('total', 20)
         pending_discount = order.get('pending_discount', 0)
         final_payable = total - pending_discount
+        order['final_payable'] = final_payable
         
         markup = InlineKeyboardMarkup(row_width=1)
         markup.add(InlineKeyboardButton("🏠 Main Menu", callback_data="back_to_main"))
@@ -912,10 +931,10 @@ def handle_flow(call):
         yt_links_text = ""
         
         try:
-            records_sheet4 = sheet4.get_all_values()
+            records_yt = sheet2_yt.get_all_values()
             for course_input in courses:
                 s_term = clean_string(course_input)
-                for row in records_sheet4:
+                for row in records_yt:
                     if len(row) > 3:
                         r_course = clean_string(row[0])
                         r_medium = str(row[1]).strip().upper() if len(row) > 1 and str(row[1]).strip() != "" else "HINDI"
@@ -969,16 +988,13 @@ def continuous_check(message):
     chat_type = message.chat.type
     
     if chat_type in ['group', 'supergroup']:
-        # Agar admin hai, toh kuch delete mat karo
         if is_admin(message.chat.id, user_id): 
             return
         
-        # Agar user ne channel join nahi kiya hai, toh uski message delete karo (Force Join)
         if not check_membership(user_id):
             try: bot.delete_message(message.chat.id, message.message_id)
             except: pass
             
-        # Baaki saari normal chatting ko allow karo
         return 
             
     elif chat_type == 'private':
@@ -1004,6 +1020,8 @@ def continuous_check(message):
                     else:
                         c_str = ",".join(USER_STATE[user_id].get('raw_courses', [])) if user_id in USER_STATE else "N/A"
                         med_str = USER_STATE[user_id].get('medium', 'N/A') if user_id in USER_STATE else "N/A"
+                    
+                    final_amt = USER_STATE[user_id].get('final_payable', USER_STATE[user_id].get('total', 20))
                         
                     try:
                         forward_caption = (
@@ -1011,7 +1029,8 @@ def continuous_check(message):
                             f"👤 <b>Client Name:</b> {message.from_user.first_name}\n"
                             f"🆔 <b>System ID:</b> <code>{user_id}</code>\n"
                             f"📚 <b>Selected Courses:</b> {c_str}\n"
-                            f"🗣️ <b>Medium Selected:</b> {med_str}\n\n"
+                            f"🗣️ <b>Medium Selected:</b> {med_str}\n"
+                            f"💵 <b>Amount Paid:</b> ₹{final_amt}\n\n"
                             "Admin: Please verify the transaction and select an action below:"
                         )
                         markup = InlineKeyboardMarkup(row_width=1)
@@ -1067,7 +1086,7 @@ def index():
     return 'Student Help Club Corporate Server is actively running!', 200
 
 if __name__ == "__main__":
-    RENDER_URL = "https://YOUR_RENDER_URL_HERE" 
+    RENDER_URL = "https://studenthelpclubbot.onrender.com" 
     
     try:
         bot.remove_webhook()
